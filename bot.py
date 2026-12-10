@@ -1,219 +1,551 @@
+Python
+
 import telebot
 from telebot import types
-import json
-import time
+import sqlite3
+import hashlib
+import secrets
+import re
+import random
 import os
-import threading
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from datetime import datetime
 
-# خادم ويب لإبقاء البوت نشطاً 24 ساعة على Render
-class KeepAlive(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"Ichancy Bot is Live 24/7")
+# =========================
+# SETTINGS
+# =========================
 
-def run_web():
-    port = int(os.environ.get("PORT", 8080))
-    HTTPServer(("0.0.0.0", port), KeepAlive).serve_forever()
-
-threading.Thread(target=run_web, daemon=True).start()
-
-# إعدادات البوت
-API_TOKEN = '9169988926:AAHGhjH_JysN34Kfx1dTcExRP6uu_JPF6rs'
+API_TOKEN = "9169988926:AAHGhjH_JysN34Kfx1dTcExRP6uu_JPF6rs"
 ADMIN_ID = 7433018409
-SUPPORT_USER = 'taimyt894'
-SYRIATEL_CASH = '0933538307'
-SHAM_CASH_ACCOUNT = 'de4bff6407715b1bc3b165268dca0d61'
-SHAM_CASH_NAME = 'تيم فراس سلوم'
-SITE_URL = 'https://ichancy.com'
-
-# ضع رابط عجلة الحظ (Netlify) هنا إذا أردتها تطبيقاً، أو اتركه ليعمل كزر مباشر
-WHEEL_WEBAPP_URL = 'https://netlify.app'
-SPIN_COOLDOWN = 86400
+SUPPORT_USER = "taimyt894"
 
 bot = telebot.TeleBot(API_TOKEN)
-users_data = {}
 
-# تفعيل الزر الأزرق بجانب مربع الكتابة
-bot.set_my_commands([
-    types.BotCommand("start", "تشغيل البوت والقائمة الرئيسية"),
-    types.BotCommand("balance", "عرض رصيدي الحالي")
-])
-bot.set_chat_menu_button(menu_button=types.MenuButtonCommands(type="commands"))
+DB = "bot_database.db"
+
+# نقاط تجريبية فقط، لا تمثل أموالاً
+PRIZES = [10, 20, 30, 50, 100, 200, 500, 1000]
+WEIGHTS = [95, 2, 1, 1, 1, 0, 0, 0]
+
+# =========================
+# DATABASE
+# =========================
+
+def connect():
+    con = sqlite3.connect(DB)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def init_db():
+    con = connect()
+
+    con.execute("""
+    CREATE TABLE IF NOT EXISTS users (
+        uid INTEGER PRIMARY KEY,
+        username TEXT UNIQUE,
+        password_hash TEXT,
+        salt TEXT,
+        balance INTEGER DEFAULT 0,
+        created_at TEXT
+    )
+    """)
+
+    con.execute("""
+    CREATE TABLE IF NOT EXISTS history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        uid INTEGER,
+        action TEXT,
+        amount INTEGER,
+        created_at TEXT
+    )
+    """)
+
+    con.execute("""
+    CREATE TABLE IF NOT EXISTS spins (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        uid INTEGER,
+        prize INTEGER,
+        created_at TEXT
+    )
+    """)
+
+    con.commit()
+    con.close()
+
 
 def get_user(uid):
-    if uid not in users_data:
-        users_data[uid] = {'balance': 0, 'ichancy_user': None, 'referrals': 0, 'history': [], 'last_spin': 0}
-    return users_data[uid]
+    con = connect()
+    user = con.execute(
+        "SELECT * FROM users WHERE uid=?", (uid,)
+    ).fetchone()
+    con.close()
+    return user
 
-def main_inline_menu():
+
+def add_history(uid, action, amount):
+    con = connect()
+    con.execute("""
+        INSERT INTO history(uid, action, amount, created_at)
+        VALUES (?, ?, ?, ?)
+    """, (uid, action, amount, datetime.now().isoformat()))
+    con.commit()
+    con.close()
+
+
+init_db()
+
+
+# =========================
+# KEYBOARDS
+# =========================
+
+def main_menu():
     m = types.InlineKeyboardMarkup(row_width=2)
-    m.add(types.InlineKeyboardButton("⚡ معلومات الحساب", callback_data="account_info"))
-    m.add(types.InlineKeyboardButton("✳️ جميع العروض", callback_data="offers"))
+
     m.add(
-        types.InlineKeyboardButton("📥 شحن محفظة البوت", callback_data="deposit_bot"),
-        types.InlineKeyboardButton("📤 السحب من محفظة البوت", callback_data="withdraw_bot")
+        types.InlineKeyboardButton(
+            "👤 حسابي", callback_data="account"
+        ),
+        types.InlineKeyboardButton(
+            "🆕 إنشاء حساب", callback_data="create"
+        )
     )
+
     m.add(
-        types.InlineKeyboardButton("⬇️ سحب من ichancy", callback_data="withdraw_ichancy"),
-        types.InlineKeyboardButton("⬆️ شحن حساب ichancy", callback_data="deposit_ichancy")
+        types.InlineKeyboardButton(
+            "🎡 عجلة النقاط", callback_data="wheel"
+        ),
+        types.InlineKeyboardButton(
+            "💰 رصيدي التجريبي", callback_data="balance"
+        )
     )
-    m.add(types.InlineKeyboardButton("😱 التعبئة بالدين", callback_data="loan"))
-    m.add(types.InlineKeyboardButton("💸 الكاشباك", callback_data="cashback"))
-    m.add(types.InlineKeyboardButton("🥳 اليانصيب الاسبوعي", callback_data="lottery"))
-    m.add(types.InlineKeyboardButton("🔥 شارك إصابتك", callback_data="share_win"))
-    m.add(types.InlineKeyboardButton("🎁 كود هدية", callback_data="gift_code"))
+
     m.add(
-        types.InlineKeyboardButton("📜 عرض السجل المالي", callback_data="history"),
-        types.InlineKeyboardButton("👥 الإحالات", callback_data="referrals")
+        types.InlineKeyboardButton(
+            "📜 سجل العمليات", callback_data="history"
+        )
     )
-    m.add(types.InlineKeyboardButton("🗑️ حذف الحساب", callback_data="delete_account"))
-    m.add(types.InlineKeyboardButton("🌐 الذهاب للموقع", url=SITE_URL))
-    m.add(types.InlineKeyboardButton("💬 مراسلة الدعم", url=f"https://t.me{SUPPORT_USER}"))
-    m.add(types.InlineKeyboardButton("💸 استرداد آخر طلب سحب", callback_data="refund_withdraw"))
-    m.add(types.InlineKeyboardButton("🎡 تدوير العجلة", web_app=types.WebAppInfo(url=WHEEL_WEBAPP_URL)))
-    m.add(types.InlineKeyboardButton("📜 دليل المستخدم وشروط البوت", callback_data="terms"))
+
+    m.add(
+        types.InlineKeyboardButton(
+            "💬 الدعم الفني",
+            url=f"https://t.me/{SUPPORT_USER}"
+        )
+    )
+
     return m
 
-def back_button():
+
+def back_menu():
     m = types.InlineKeyboardMarkup()
-    m.add(types.InlineKeyboardButton("🔙 العودة للقائمة الرئيسية", callback_data="main_menu"))
+    m.add(types.InlineKeyboardButton(
+        "🔙 القائمة الرئيسية", callback_data="main"
+    ))
     return m
-@bot.message_handler(commands=['start'])
-def send_welcome(message):
-    uid = message.from_user.id
-    get_user(uid)
-    args = message.text.split()
-    if len(args) > 1 and args[1].isdigit():
-        ref_id = int(args[1])
-        if ref_id != uid and ref_id in users_data:
-            users_data[ref_id]['referrals'] += 1
-            try:
-                bot.send_message(ref_id, f"🎉 مبروك! لديك إحالة جديدة (L1)\n🆔 معرف المستخدم: `{uid}`", parse_mode="Markdown")
-            except:
-                pass
-    
-    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    kb.add(types.KeyboardButton("🎡 افتح عجلة الحظ", web_app=types.WebAppInfo(url=WHEEL_WEBAPP_URL)))
-    bot.send_message(message.chat.id, "👋 أهلاً بك في البوت الرسمي لـ Ichancy!", reply_markup=kb)
-    bot.send_message(message.chat.id, "اختر إحدى الخدمات أدناه:", reply_markup=main_inline_menu())
 
-@bot.message_handler(commands=['balance'])
-def send_balance_cmd(message):
-    user = get_user(message.from_user.id)
-    bot.send_message(message.chat.id, f"💰 **رصيد محفظتك الحالي:** `{user['balance']} ل.س`", reply_markup=back_button(), parse_mode="Markdown")
 
-@bot.message_handler(content_types=['web_app_data'])
-def handle_webapp_spin(message):
+# =========================
+# PASSWORD SECURITY
+# =========================
+
+def hash_password(password, salt):
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode(),
+        bytes.fromhex(salt),
+        200000
+    ).hex()
+
+
+# =========================
+# START
+# =========================
+
+@bot.message_handler(commands=["start"])
+def start(message):
     uid = message.from_user.id
+
+    con = connect()
+    con.execute("""
+        INSERT OR IGNORE INTO users(uid, created_at)
+        VALUES (?, ?)
+    """, (uid, datetime.now().isoformat()))
+    con.commit()
+    con.close()
+
+    bot.send_message(
+        uid,
+        "👋 أهلاً بك في البوت!\n\n"
+        "اختر الخدمة التي تريدها:",
+        reply_markup=main_menu()
+    )
+
+
+# =========================
+# CALLBACKS
+# =========================
+
+@bot.callback_query_handler(func=lambda c: True)
+def callbacks(call):
+
+    uid = call.from_user.id
+    data = call.data
+
+    bot.answer_callback_query(call.id)
+
+    if data == "main":
+        bot.send_message(
+            uid,
+            "🏠 القائمة الرئيسية:",
+            reply_markup=main_menu()
+        )
+
+    elif data == "account":
+        user = get_user(uid)
+
+        if not user["username"]:
+            bot.send_message(
+                uid,
+                "❌ لم تنشئ حساباً بعد.",
+                reply_markup=back_menu()
+            )
+            return
+
+        bot.send_message(
+            uid,
+            f"👤 اسم المستخدم: {user['username']}\n"
+            f"💰 النقاط التجريبية: {user['balance']}",
+            reply_markup=back_menu()
+        )
+
+    elif data == "create":
+        user = get_user(uid)
+
+        if user["username"]:
+            bot.send_message(
+                uid,
+                "⚠️ لديك حساب مسجل مسبقاً.",
+                reply_markup=back_menu()
+            )
+            return
+
+        msg = bot.send_message(
+            uid,
+            "✍️ أدخل اسم المستخدم الذي تريده.\n\n"
+            "الشروط:\n"
+            "• 6 أحرف أو أرقام على الأقل.\n"
+            "• أحرف إنجليزية وأرقام فقط."
+        )
+
+        bot.register_next_step_handler(
+            msg, process_username
+        )
+
+    elif data == "balance":
+        user = get_user(uid)
+
+        bot.send_message(
+            uid,
+            f"💰 رصيدك التجريبي: {user['balance']} نقطة",
+            reply_markup=back_menu()
+        )
+
+    elif data == "history":
+        con = connect()
+
+        rows = con.execute("""
+            SELECT action, amount, created_at
+            FROM history
+            WHERE uid=?
+            ORDER BY id DESC LIMIT 10
+        """, (uid,)).fetchall()
+
+        con.close()
+
+        if not rows:
+            text = "📜 لا توجد عمليات مسجلة."
+        else:
+            text = "📜 آخر عملياتك:\n\n"
+
+            for row in rows:
+                text += (
+                    f"• {row['action']}: "
+                    f"{row['amount']} نقطة\n"
+                )
+
+        bot.send_message(
+            uid, text, reply_markup=back_menu()
+        )
+
+    elif data == "wheel":
+        user = get_user(uid)
+
+        if not user["username"]:
+            bot.send_message(
+                uid,
+                "أنشئ حسابك أولاً.",
+                reply_markup=back_menu()
+            )
+            return
+
+        m = types.InlineKeyboardMarkup()
+        m.add(types.InlineKeyboardButton(
+            "🎡 ابدأ تدوير العجلة",
+            callback_data="spin"
+        ))
+        m.add(types.InlineKeyboardButton(
+            "🔙 رجوع", callback_data="main"
+        ))
+
+        bot.send_message(
+            uid,
+            "🎡 عجلة النقاط التجريبية\n\n"
+            "الجوائز: 10، 20، 30، 50، "
+            "100، 200، 500، 1000 نقطة.\n\n"
+            "احتمال 10 نقاط: 95%\n"
+            "احتمال 1000 نقطة: 0%\n\n"
+            "هذه نقاط تجريبية وليست أموالاً.",
+            reply_markup=m
+        )
+
+    elif data == "spin":
+        spin_wheel(uid)
+
+
+# =========================
+# CREATE ACCOUNT
+# =========================
+
+def process_username(message):
+
+    uid = message.from_user.id
+    username = message.text.strip()
+
+    if not re.fullmatch(r"[a-zA-Z0-9]{6,32}", username):
+        msg = bot.send_message(
+            uid,
+            "❌ الاسم غير صالح.\n"
+            "يجب أن يحتوي على 6 أحرف أو أرقام على الأقل.\n"
+            "حاول مرة ثانية:"
+        )
+        bot.register_next_step_handler(
+            msg, process_username
+        )
+        return
+
+    con = connect()
+
+    exists = con.execute(
+        "SELECT uid FROM users WHERE username=?",
+        (username,)
+    ).fetchone()
+
+    con.close()
+
+    if exists:
+        msg = bot.send_message(
+            uid,
+            "❌ اسم المستخدم مستخدم مسبقاً.\n"
+            "اختر اسماً آخر:"
+        )
+        bot.register_next_step_handler(
+            msg, process_username
+        )
+        return
+
+    msg = bot.send_message(
+        uid,
+        "✅ الاسم مقبول!\n\n"
+        "🔐 أدخل كلمة المرور.\n"
+        "يجب أن تتكون من 6 أحرف أو أرقام على الأقل.\n"
+        "لا تستخدم كلمة مرور حساباتك الأخرى."
+    )
+
+    bot.register_next_step_handler(
+        msg,
+        lambda m: process_password(m, username)
+    )
+
+
+def process_password(message, username):
+
+    uid = message.from_user.id
+    password = message.text.strip()
+
+    if not re.fullmatch(r"[a-zA-Z0-9]{6,64}", password):
+        msg = bot.send_message(
+            uid,
+            "❌ كلمة المرور غير صالحة.\n"
+            "أدخل 6 أحرف أو أرقام على الأقل:"
+        )
+        bot.register_next_step_handler(
+            msg,
+            lambda m: process_password(m, username)
+        )
+        return
+
+    salt = secrets.token_hex(16)
+    password_hash = hash_password(password, salt)
+
+    con = connect()
+
+    try:
+        con.execute("""
+            UPDATE users
+            SET username=?, password_hash=?, salt=?
+            WHERE uid=?
+        """, (username, password_hash, salt, uid))
+
+        con.commit()
+
+    except sqlite3.IntegrityError:
+        bot.send_message(uid, "❌ الاسم مستخدم مسبقاً.")
+        con.close()
+        return
+
+    con.close()
+
+    try:
+        bot.delete_message(
+            message.chat.id,
+            message.message_id
+        )
+    except Exception:
+        pass
+
+    bot.send_message(
+        uid,
+        "🎉 تم إنشاء حسابك بنجاح!\n\n"
+        f"👤 اسم المستخدم: {username}\n"
+        "🔐 تم حفظ كلمة المرور بشكل مشفر.\n\n"
+        "احتفظ بكلمة المرور ولا تشاركها.",
+        reply_markup=main_menu()
+    )
+
+    bot.send_message(
+        ADMIN_ID,
+        f"🆕 تسجيل حساب جديد\n"
+        f"Telegram ID: {uid}\n"
+        f"Username: {username}"
+    )
+
+
+# =========================
+# WHEEL
+# =========================
+
+def spin_wheel(uid):
+
     user = get_user(uid)
-    current_time = time.time()
-    
-    if current_time - user.get('last_spin', 0) < SPIN_COOLDOWN:
-        rem = int(SPIN_COOLDOWN - (current_time - user['last_spin']))
-        bot.send_message(message.chat.id, f"⏳ انتظر {rem // 3600} ساعة و {(rem % 3600) // 60} دقيقة للمحاولة مرة أخرى.")
+
+    if not user or not user["username"]:
+        bot.send_message(
+            uid, "❌ أنشئ حسابك أولاً."
+        )
+        return
+
+    prize = random.choices(
+        PRIZES,
+        weights=WEIGHTS,
+        k=1
+    )[0]
+
+    con = connect()
+
+    con.execute("""
+        UPDATE users
+        SET balance = balance + ?
+        WHERE uid=?
+    """, (prize, uid))
+
+    con.execute("""
+        INSERT INTO spins(uid, prize, created_at)
+        VALUES (?, ?, ?)
+    """, (uid, prize, datetime.now().isoformat()))
+
+    con.commit()
+    con.close()
+
+    add_history(
+        uid,
+        "جائزة عجلة تجريبية",
+        prize
+    )
+
+    bot.send_message(
+        uid,
+        "🎉 انتهت الجولة!\n\n"
+        f"🏆 جائزتك: {prize} نقطة تجريبية\n"
+        f"💰 رصيدك الجديد: {user['balance'] + prize}",
+        reply_markup=main_menu()
+    )
+
+
+# =========================
+# ADMIN
+# =========================
+
+@bot.message_handler(commands=["credit"])
+def admin_credit(message):
+
+    if message.from_user.id != ADMIN_ID:
         return
 
     try:
-        data = json.loads(message.web_app_data.data)
-        won = int(data.get('prize', 0))
-        user['last_spin'] = current_time
-        if won > 0:
-            user['balance'] += won
-            user['history'].append(f"🎡 عجلة الحظ: +{won} ل.س")
-            bot.send_message(message.chat.id, f"🎉 تهانينا! تم إضافة مبلغ **{won}** ليرة سورية جديدة إلى رصيدك في البوت.", parse_mode="Markdown")
-        else:
-            bot.send_message(message.chat.id, "😔 حظ أوفر في المرة القادمة! حصلت على 0 ليرة سورية.")
-    except:
-        pass
+        parts = message.text.split()
 
-@bot.callback_query_handler(func=lambda call: True)
-def handle_callbacks(call):
-    uid = call.from_user.id
-    user = get_user(uid)
-    data = call.data
+        target = int(parts[1])
+        amount = int(parts[2])
 
-    if data == "main_menu":
-        bot.edit_message_text("اختر إحدى الخدمات أدناه:", call.message.chat.id, call.message.message_id, reply_markup=main_inline_menu())
-    elif data == "account_info":
-        acc = user['ichancy_user'] or "غير مسجل بعد"
-        text = f"⚡ **معلومات حسابك:**\n\n🆔 معرف التليجرام: `{uid}`\n👤 حساب Ichancy: `{acc}`\n💰 رصيد محفظة البوت: **{user['balance']} ل.س**"
-        m = types.InlineKeyboardMarkup()
-        if not user['ichancy_user']:
-            m.add(types.InlineKeyboardButton("🆕 إنشاء حساب Ichancy الآن", callback_data="create_acc"))
-        m.add(types.InlineKeyboardButton("🔙 العودة للقائمة الرئيسية", callback_data="main_menu"))
-        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=m, parse_mode="Markdown")
-    elif data == "create_acc":
-        msg = bot.send_message(call.message.chat.id, "✍️ أرسل اسم المستخدم (Username) بالإنجليزية:")
-        bot.register_next_step_handler(msg, process_create_account)
-    elif data == "deposit_bot":
-        text = f"📥 **شحن محفظة البوت:**\n\n🔸 **سيريتل كاش:** `{SYRIATEL_CASH}`\n🔹 **شام كاش:** `{SHAM_CASH_ACCOUNT}` ({SHAM_CASH_NAME})\n\nأرسل **طريقة الدفع + رقم العملية + المبلغ**:"
-        msg = bot.send_message(call.message.chat.id, text, parse_mode="Markdown")
-        bot.register_next_step_handler(msg, process_deposit_bot)
-    elif data == "withdraw_bot":
-        msg = bot.send_message(call.message.chat.id, "📤 أرسل **المبلغ + طريقة الاستلام + الرقم**:", parse_mode="Markdown")
-        bot.register_next_step_handler(msg, process_withdraw_bot)
-    elif data == "deposit_ichancy":
-        if not user['ichancy_user']:
-            bot.answer_callback_query(call.id, "⚠️ أنشئ حساب Ichancy أولاً!", show_alert=True)
-            return
-        msg = bot.send_message(call.message.chat.id, f"⬆️ رصيدك: {user['balance']} ل.س\nأرسل المبلغ المطلوب تحويله:")
-        bot.register_next_step_handler(msg, process_transfer_to_ichancy)
-    elif data == "referrals":
-        ref_link = f"https://t.me{bot.get_me().username}?start={uid}"
-        bot.edit_message_text(f"👥 عدد إحالاتك: **{user['referrals']}**\nرابط الدعوة:\n`{ref_link}`", call.message.chat.id, call.message.message_id, reply_markup=back_button(), parse_mode="Markdown")
-    elif data == "gift_code":
-        msg = bot.send_message(call.message.chat.id, "🎁 أدخل كود الهدية:")
-        bot.register_next_step_handler(msg, process_gift_code)
-    elif data == "history":
-        hist = "\n".join(user['history'][-5:]) if user['history'] else "لا توجد عمليات بعد."
-        bot.edit_message_text(f"📜 **آخر 5 عمليات:**\n\n{hist}", call.message.chat.id, call.message.message_id, reply_markup=back_button(), parse_mode="Markdown")
-    elif data == "terms":
-        bot.edit_message_text("📜 **شروط البوت:**\n1. الشحن عبر سيريتل كاش وشام كاش.\n2. التنفيذ خلال دقائق.", call.message.chat.id, call.message.message_id, reply_markup=back_button(), parse_mode="Markdown")
-    elif data.startswith("approve_") and uid == ADMIN_ID:
-        _, tid, amt = data.split("_")
-        tuser = get_user(int(tid))
-        tuser['balance'] += int(amt)
-        tuser['history'].append(f"✅ شحن: +{amt} ل.س")
-        bot.send_message(int(tid), f"✅ تم إضافة **{amt} ل.س** إلى محفظتك!", parse_mode="Markdown")
-        bot.edit_message_text(f"تم شحن {amt} للمستخدم {tid} ✔️", call.message.chat.id, call.message.message_id)
-    else:
-        bot.answer_callback_query(call.id, "⏳ هذه الميزة قيد التفعيل حالياً!", show_alert=True)
+        if amount <= 0 or amount > 1000000:
+            raise ValueError
 
-def process_create_account(message):
-    user = get_user(message.from_user.id)
-    user['ichancy_user'] = message.text.strip()
-    bot.send_message(message.chat.id, f"✅ تم إنشاء حسابك: `{user['ichancy_user']}`\n🔑 كلمة المرور: `123456`", reply_markup=back_button(), parse_mode="Markdown")
-
-def process_deposit_bot(message):
-    uid = message.from_user.id
-    bot.send_message(message.chat.id, "⏳ تم إرسال طلب الشحن للإدارة.", reply_markup=back_button())
-    m = types.InlineKeyboardMarkup(row_width=3)
-    m.add(types.InlineKeyboardButton("✅ +10,000", callback_data=f"approve_{uid}_10000"), types.InlineKeyboardButton("✅ +50,000", callback_data=f"approve_{uid}_50000"), types.InlineKeyboardButton("✅ +100,000", callback_data=f"approve_{uid}_100000"))
-    bot.send_message(ADMIN_ID, f"📥 **طلب شحن:** من `{uid}`\n{message.text}", reply_markup=m, parse_mode="Markdown")
-
-def process_withdraw_bot(message):
-    bot.send_message(message.chat.id, "⏳ تم استلام طلب السحب.", reply_markup=back_button())
-    bot.send_message(ADMIN_ID, f"📤 **طلب سحب:** من `{message.from_user.id}`\n{message.text}", parse_mode="Markdown")
-
-def process_transfer_to_ichancy(message):
-    user = get_user(message.from_user.id)
-    if not message.text.isdigit() or int(message.text) > user['balance'] or int(message.text) <= 0:
-        bot.send_message(message.chat.id, "❌ مبلغ غير صحيح أو رصيد غير كافٍ.", reply_markup=back_button())
+    except (IndexError, ValueError):
+        bot.reply_to(
+            message,
+            "الاستخدام:\n/credit USER_ID AMOUNT"
+        )
         return
-    amt = int(message.text)
-    user['balance'] -= amt
-    user['history'].append(f"⬆️ شحن Ichancy: -{amt} ل.س")
-    bot.send_message(message.chat.id, f"✅ تم خصم {amt} ل.س وجاري شحن `{user['ichancy_user']}`.", reply_markup=back_button(), parse_mode="Markdown")
-    bot.send_message(ADMIN_ID, f"⬆️ **شحن Ichancy:** `{user['ichancy_user']}` بمبلغ `{amt}`", parse_mode="Markdown")
 
-def process_gift_code(message):
-    if message.text.strip() == "VIP2026":
-        get_user(message.from_user.id)['balance'] += 5000
-        bot.send_message(message.chat.id, "🎉 مبروك! حصلت على 5,000 ل.س هدية!", reply_markup=back_button())
-    else:
-        bot.send_message(message.chat.id, "❌ كود غير صحيح.", reply_markup=back_button())
+    con = connect()
 
-print("البوت يعمل الآن بنجاح...")
-bot.infinity_polling()
+    result = con.execute(
+        "UPDATE users SET balance=balance+? WHERE uid=?",
+        (amount, target)
+    )
+
+    con.commit()
+    changed = result.rowcount
+    con.close()
+
+    if not changed:
+        bot.reply_to(message, "❌ المستخدم غير موجود.")
+        return
+
+    add_history(
+        target,
+        "إضافة نقاط إدارية تجريبية",
+        amount
+    )
+
+    bot.reply_to(
+        message,
+        f"✅ تمت إضافة {amount} نقطة تجريبية."
+    )
+
+    bot.send_message(
+        target,
+        f"🎁 تمت إضافة {amount} نقطة تجريبية إلى حسابك."
+    )
+
+
+# =========================
+# RUN
+# =========================
+
+print("Bot is running...")
+bot.infinity_polling(
+    skip_pending=True,
+    timeout=30,
+    long_polling_timeout=30
+)
